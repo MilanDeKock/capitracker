@@ -69,6 +69,7 @@
     const T_HISTORY   = 'Transactions';
     const T_BUDGET    = 'Budget';
     const T_OVERRIDES = 'Budget Overrides';  // per-cycle adjustments to budget lines
+    const T_CYCLEDATES= 'Cycle Dates';       // per-cycle start-date overrides (early paydays etc)
     const T_RULES     = 'Rules';
     const T_SETTINGS  = 'Settings';
 
@@ -83,6 +84,10 @@
       //   Km/Day   = average km driven per day (only used when Forecast='petrol')
       [T_BUDGET]:    ['Line','Amount','Forecast','L/100','Km/Day'],
       [T_OVERRIDES]: ['Cycle','Line','Amount'],
+      // Cycle = the cycle's natural (anchor-derived) start key; Start = the custom
+      // start date for that cycle. A cycle runs until the day before the next
+      // cycle's effective start, so cycles stay contiguous.
+      [T_CYCLEDATES]:['Cycle','Start'],
       [T_RULES]:     ['Line','Type','Value'],
       [T_SETTINGS]:  ['Key','Value'],
     };
@@ -137,7 +142,7 @@
 
     function ensureTabs_() {
       const ss = SpreadsheetApp.getActiveSpreadsheet();
-      for (const tabName of [T_RAW, T_HISTORY, T_BUDGET, T_OVERRIDES, T_RULES, T_SETTINGS]) {
+      for (const tabName of [T_RAW, T_HISTORY, T_BUDGET, T_OVERRIDES, T_CYCLEDATES, T_RULES, T_SETTINGS]) {
         if (ss.getSheetByName(tabName)) continue;
         const sheet = ss.insertSheet(tabName);
         const h = HEADERS[tabName];
@@ -446,6 +451,7 @@
         case 'purge-row':            return purgeRow_(body);
         case 'save-budget':          return overwriteTab_(T_BUDGET, body.rows || []);
         case 'save-budget-overrides':return overwriteTab_(T_OVERRIDES, body.rows || []);
+        case 'save-cycle-dates':     return overwriteTab_(T_CYCLEDATES, body.rows || []);
         case 'save-rules':           return overwriteTab_(T_RULES, body.rows || []);
         case 'save-settings':        return overwriteSettings_(body.settings || {});
         case 'chat':                 return chatWithGemini_(body.messages || [], body.context || {});
@@ -527,6 +533,7 @@
         transactions:     readTab_(T_HISTORY),
         budget:           readTab_(T_BUDGET),
         budgetOverrides:  readTab_(T_OVERRIDES),
+        cycleDates:       readTab_(T_CYCLEDATES),
         rules:            readTab_(T_RULES),
         settings:         readSettings_(),
       };

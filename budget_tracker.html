@@ -125,11 +125,12 @@ function prettyDate(iso) {
   if (!d) return '—';
   return d.toLocaleDateString('en-ZA', { day: '2-digit', month: 'short', year: 'numeric' });
 }
-function prettyCycle(cycleStartISO, anchorDay) {
-  const s = parseISO(cycleStartISO);
-  if (!s) return '—';
-  const e = new Date(s.getFullYear(), s.getMonth() + 1, s.getDate());
-  e.setDate(e.getDate() - 1);
+function prettyCycle(cycleStartISO, anchorDay, cycleDates) {
+  // Override-aware: when cycleDates is supplied, the window reflects any custom
+  // start dates (this cycle's own, and the next cycle's which caps the end).
+  const w = cycleWindow(cycleStartISO, anchorDay, cycleDates);
+  const s = parseISO(w.from), e = parseISO(w.to);
+  if (!s || !e) return '—';
   const sStr = s.toLocaleDateString('en-ZA', { day: '2-digit', month: 'short' });
   const eStr = e.toLocaleDateString('en-ZA', { day: '2-digit', month: 'short', year: 'numeric' });
   return `${sStr} – ${eStr}`;
@@ -144,6 +145,45 @@ function shiftCycle(cycleStartISO, months) {
   if (!d) return null;
   d.setMonth(d.getMonth() + months);
   return toISO(d);
+}
+
+/* ----------------------------------------------------------------------------
+   Per-cycle start-date overrides.
+   A cycle is still identified by its natural (anchor-derived) start key, but its
+   effective window can be pulled earlier or pushed later by an override — e.g. an
+   early December payday. `cycleDates` is a map of naturalCycleKeyISO → custom
+   start ISO. Cycles stay contiguous: a cycle runs until the day before the next
+   cycle's effective start, so there are never gaps or double-counted days.
+   ---------------------------------------------------------------------------- */
+// Effective start ISO for a cycle identified by its natural key.
+function effCycleStartISO(naturalKeyISO, cycleDates) {
+  const ov = cycleDates && cycleDates[naturalKeyISO];
+  return ov || naturalKeyISO;
+}
+// Which cycle (by natural key) does a date fall into, honouring start overrides?
+// With no overrides this is exactly cycleKey(). With overrides, a date near a
+// shifted boundary is re-homed into the adjacent cycle it actually belongs to.
+function resolveCycleKey(dateStr, anchorDay, cycleDates) {
+  const natural = cycleKey(dateStr, anchorDay);
+  if (!cycleDates || Object.keys(cycleDates).length === 0) return natural;
+  const dISO = toISO(parseISO(dateStr) || new Date());
+  let key = natural;
+  for (let i = 0; i < 24; i++) {
+    const start     = effCycleStartISO(key, cycleDates);
+    const nextStart = effCycleStartISO(shiftCycle(key, 1), cycleDates);
+    if (dISO < start)      { key = shiftCycle(key, -1); continue; }
+    if (dISO >= nextStart) { key = shiftCycle(key, 1);  continue; }
+    break;
+  }
+  return key;
+}
+// Effective {from, to} window (inclusive ISO dates) for a cycle's natural key.
+function cycleWindow(naturalKeyISO, anchorDay, cycleDates) {
+  const from = effCycleStartISO(naturalKeyISO, cycleDates);
+  const nextStart = effCycleStartISO(shiftCycle(naturalKeyISO, 1), cycleDates);
+  const e = parseISO(nextStart);
+  if (e) e.setDate(e.getDate() - 1);
+  return { from, to: e ? toISO(e) : from };
 }
 
 /* ============================================================================
@@ -327,6 +367,7 @@ function BudgetTracker() {
   const [config, setConfig]               = useState(() => loadLS(K.config, { sheetUrl: '', sheetToken: '' }));
   const [budget, setBudget]               = useState(cached.budget         || []);
   const [budgetOverrides, setBudgetOverrides] = useState(cached.budgetOverrides || []);
+  const [cycleDates, setCycleDates]       = useState(cached.cycleDates     || []);
   const [rules, setRules]                 = useState(cached.rules          || []);
   const [settings, setSettings]           = useState(cached.settings       || { netIncome: 0, anchorDay: 25, fuelGrade: 'p95Coastal' });
   const [rawStatements, setRawStatements] = useState(cached.rawStatements  || []);
@@ -398,6 +439,7 @@ function BudgetTracker() {
       history:         next.history         ?? history,
       budget:          next.budget          ?? budget,
       budgetOverrides: next.budgetOverrides ?? budgetOverrides,
+      cycleDates:      next.cycleDates      ?? cycleDates,
       rules:           next.rules           ?? rules,
       settings:        next.settings        ?? settings,
     });
@@ -434,6 +476,10 @@ function BudgetTracker() {
         line: String(r.Line || ''),
         amount: Number(r.Amount) || 0,
       })).filter(o => o.cycle && o.line);
+      const nCycleDates = (data.cycleDates || []).map(r => ({
+        cycle: String(r.Cycle || '').slice(0, 10),
+        start: String(r.Start || '').slice(0, 10),
+      })).filter(c => c.cycle && c.start);
       const nRules   = (data.rules  || []).map(r => ({ line: String(r.Line || ''), type: String(r.Type || ''), value: String(r.Value || '') })).filter(r => r.line && r.type);
       const s = data.settings || {};
       const invertedRaw = String(s['Inverted Accounts'] || '');
@@ -449,6 +495,7 @@ function BudgetTracker() {
       setHistory(nHist);
       setBudget(nBudget);
       setBudgetOverrides(nOverrides);
+      setCycleDates(nCycleDates);
       setRules(nRules);
       setSettings(nSettings);
       // Hydrate hiddenHashes from the server's Settings → "HiddenHashes" key.
@@ -465,7 +512,7 @@ function BudgetTracker() {
           }
         }
       } catch (_) {}
-      saveLS(K.cache, { rawStatements: nRaw, history: nHist, budget: nBudget, budgetOverrides: nOverrides, rules: nRules, settings: nSettings });
+      saveLS(K.cache, { rawStatements: nRaw, history: nHist, budget: nBudget, budgetOverrides: nOverrides, cycleDates: nCycleDates, rules: nRules, settings: nSettings });
       const info = data.pullInfo || null;
       const tail = `${nRaw.length} raw rows, ${nHist.length} in history.`;
       let message;
@@ -547,15 +594,14 @@ function BudgetTracker() {
     return out;
   }, [history, rawStatements, csvRows, rules, overrides, splitOverrides, budgetDateOverrides, hiddenHashes]);
 
-  // Default date range — current cycle
+  // Default date range — current cycle. Honours per-cycle start-date overrides,
+  // so an early payday moves which cycle "today" falls into and reshapes its
+  // window ([effective start → day before the next cycle's effective start]).
   const defaultRange = useMemo(() => {
     const today = toISO(new Date());
-    const start = cycleStartFor(today, settings.anchorDay);
-    const endExcl = new Date(start.getFullYear(), start.getMonth() + 1, settings.anchorDay);
-    const endIncl = new Date(endExcl);
-    endIncl.setDate(endIncl.getDate() - 1);
-    return { from: toISO(start), to: toISO(endIncl) };
-  }, [settings.anchorDay]);
+    const key = resolveCycleKey(today, settings.anchorDay, cycleDatesMap);
+    return cycleWindow(key, settings.anchorDay, cycleDatesMap);
+  }, [settings.anchorDay, cycleDatesMap]);
 
   const [dateRange, setDateRange] = useState(defaultRange);
   useEffect(() => { setDateRange(defaultRange); }, [defaultRange]);
@@ -597,10 +643,10 @@ function BudgetTracker() {
     const set = new Set();
     for (const t of allTxs) {
       const d = effectiveDate(t);
-      if (d) set.add(cycleKey(d, settings.anchorDay));
+      if (d) set.add(resolveCycleKey(d, settings.anchorDay, cycleDatesMap));
     }
     return Array.from(set).sort();
-  }, [allTxs, settings.anchorDay]);
+  }, [allTxs, settings.anchorDay, cycleDatesMap]);
 
   const cycleActuals = useMemo(() => {
     const result = {};
@@ -608,7 +654,7 @@ function BudgetTracker() {
     for (const t of allTxs) {
       if (!t.amount) continue;
       const sign = t.amount < 0 ? 1 : -1;
-      const cy = cycleKey(effectiveDate(t), settings.anchorDay);
+      const cy = resolveCycleKey(effectiveDate(t), settings.anchorDay, cycleDatesMap);
       if (!result[cy]) result[cy] = {};
       if (t.splits && t.splits.length) {
         for (const s of t.splits) {
@@ -621,7 +667,7 @@ function BudgetTracker() {
       }
     }
     return result;
-  }, [allTxs, allCycles, settings.anchorDay]);
+  }, [allTxs, allCycles, settings.anchorDay, cycleDatesMap]);
 
   // Default budget lines + any one-off lines added via per-cycle overrides.
   // Lets users tag transactions to temp lines (e.g. "Mission Trip") that
@@ -1067,6 +1113,30 @@ function BudgetTracker() {
     }
   }
 
+  // Save per-cycle start-date overrides to the 'Cycle Dates' tab. Each row is a
+  // natural cycle key → the custom start date to begin that cycle on.
+  async function handleSaveCycleDates(newCycleDates) {
+    const prev = cycleDates;
+    setCycleDates(newCycleDates);
+    try {
+      const rows = newCycleDates.map(c => ({ Cycle: c.cycle, Start: c.start }));
+      await sheetFetch(config, null, { action: 'save-cycle-dates', rows });
+      cacheSnapshot({ cycleDates: newCycleDates });
+      setSyncStatus({ kind: 'ok', message: 'Cycle dates saved.', when: new Date() });
+    } catch (e) {
+      setCycleDates(prev);
+      setSyncStatus({ kind: 'err', message: 'Cycle dates save failed: ' + (e.message || String(e)), when: new Date() });
+    }
+  }
+
+  // Map of naturalCycleKeyISO → custom start ISO, for the override-aware cycle
+  // helpers (resolveCycleKey / cycleWindow / prettyCycle).
+  const cycleDatesMap = useMemo(() => {
+    const m = {};
+    for (const c of cycleDates) if (c.cycle && c.start) m[c.cycle] = c.start;
+    return m;
+  }, [cycleDates]);
+
   // Merge default budget with per-cycle overrides for a given cycle key.
   // Lines that exist only as overrides (e.g. one-off "Mission Trip") are
   // appended at the end. Returns an array with the same shape as `budget`.
@@ -1182,6 +1252,7 @@ function BudgetTracker() {
         {tab === 'dashboard'    && <Dashboard
                                       budget={budget}
                                       budgetOverrides={budgetOverrides}
+                                      cycleDatesMap={cycleDatesMap}
                                       effectiveBudgetForCycle={effectiveBudgetForCycle}
                                       actuals={actuals}
                                       settings={settings}
@@ -1208,6 +1279,7 @@ function BudgetTracker() {
                                       setOverride={setOverride}
                                       clearOverride={clearOverride}
                                       anchorDay={settings.anchorDay}
+                                      cycleDatesMap={cycleDatesMap}
                                       onPostToHistory={handlePostToHistory}
                                       onEditHistoryLine={handleEditHistoryLine}
                                       onDeleteHistoryRow={handleDeleteHistoryRow}
@@ -1229,6 +1301,9 @@ function BudgetTracker() {
                                       budget={budget}
                                       budgetOverrides={budgetOverrides}
                                       onSaveOverrides={handleSaveBudgetOverrides}
+                                      cycleDates={cycleDates}
+                                      cycleDatesMap={cycleDatesMap}
+                                      onSaveCycleDates={handleSaveCycleDates}
                                       anchorDay={settings.anchorDay}
                                       settings={settings}
                                       onSave={handleSaveBudget}
@@ -1908,27 +1983,27 @@ function ForecastPanel({ line, actual, daysElapsed, daysLeft, daysInCycle, petro
 /* ============================================================================
    Dashboard
    ========================================================================== */
-function Dashboard({ budget: defaultBudget, budgetOverrides, effectiveBudgetForCycle, actuals, settings, dateRange, setDateRange, defaultRange, windowTxs, allCycles, cycleActuals, hasData, privateMode, setPrivateMode, rawStatements, onSaveSettings, balanceOverride, setBalanceOverride, onFetchPetrolPrice, onFetchFuelHistory }) {
+function Dashboard({ budget: defaultBudget, budgetOverrides, cycleDatesMap, effectiveBudgetForCycle, actuals, settings, dateRange, setDateRange, defaultRange, windowTxs, allCycles, cycleActuals, hasData, privateMode, setPrivateMode, rawStatements, onSaveSettings, balanceOverride, setBalanceOverride, onFetchPetrolPrice, onFetchFuelHistory }) {
   if (!hasData) return <EmptyState />;
 
   // Resolve the budget for the currently-viewed cycle (defaults + any per-cycle
   // overrides). All downstream computations and tables read from this `budget`,
   // so overrides flow through to Budget vs Actual, Cashflow, Running watch, etc.
   // without any other code needing to know about overrides.
-  const currentCycleKey = cycleKey(dateRange.from, settings.anchorDay);
+  const currentCycleKey = resolveCycleKey(dateRange.from, settings.anchorDay, cycleDatesMap);
   const budget = effectiveBudgetForCycle
     ? effectiveBudgetForCycle(currentCycleKey)
     : defaultBudget;
   const hasOverridesForCycle = budget.some(b => b.overridden);
 
+  // Step to the previous/next cycle by its natural key, then resolve the window
+  // through any start-date overrides so stepping into an overridden cycle lands
+  // on its true (possibly shifted) boundaries.
   const stepCycle = (dir) => {
-    const cur = parseISO(dateRange.from);
-    if (!cur) return;
-    const newStart = new Date(cur.getFullYear(), cur.getMonth() + dir, cur.getDate());
-    const newEndExcl = new Date(newStart.getFullYear(), newStart.getMonth() + 1, newStart.getDate());
-    const newEndIncl = new Date(newEndExcl);
-    newEndIncl.setDate(newEndIncl.getDate() - 1);
-    setDateRange({ from: toISO(newStart), to: toISO(newEndIncl) });
+    const curKey = resolveCycleKey(dateRange.from, settings.anchorDay, cycleDatesMap);
+    const newKey = shiftCycle(curKey, dir);
+    if (!newKey) return;
+    setDateRange(cycleWindow(newKey, settings.anchorDay, cycleDatesMap));
   };
 
   const totalBudget = budget.reduce((s, b) => s + b.amount, 0);
@@ -2481,7 +2556,7 @@ function Dashboard({ budget: defaultBudget, budgetOverrides, effectiveBudgetForC
                 <thead>
                   <tr className="text-xs uppercase tracking-wider text-stone-500 border-b border-stone-200">
                     <th className="text-left px-5 py-2 font-medium">Line</th>
-                    {allCycles.map(c => <th key={c} className="text-right px-3 py-2 font-medium whitespace-nowrap">{prettyCycle(c, settings.anchorDay)}</th>)}
+                    {allCycles.map(c => <th key={c} className="text-right px-3 py-2 font-medium whitespace-nowrap">{prettyCycle(c, settings.anchorDay, cycleDatesMap)}</th>)}
                   </tr>
                 </thead>
                 <tbody>
@@ -2508,7 +2583,7 @@ function Dashboard({ budget: defaultBudget, budgetOverrides, effectiveBudgetForC
 /* ============================================================================
    Transactions
    ========================================================================== */
-function Transactions({ allTxs, lineNames, overrides, setOverride, clearOverride, anchorDay, onPostToHistory, onEditHistoryLine, onDeleteHistoryRow, onMergeTwoSelected, onUpdateSplits, onUpdateBudgetDate, posting, newCount, newClassifiedCount, stillNeedingReview }) {
+function Transactions({ allTxs, lineNames, overrides, setOverride, clearOverride, anchorDay, cycleDatesMap, onPostToHistory, onEditHistoryLine, onDeleteHistoryRow, onMergeTwoSelected, onUpdateSplits, onUpdateBudgetDate, posting, newCount, newClassifiedCount, stillNeedingReview }) {
   const [filterLine, setFL]     = useState('');
   const [filterCycle, setFC]    = useState('');
   const [filterStatus, setFS]   = useState('');
@@ -2524,16 +2599,16 @@ function Transactions({ allTxs, lineNames, overrides, setOverride, clearOverride
   // off the natural posting date would hide overridden rows from their new cycle.
   const cycles = useMemo(() => {
     const s = new Set();
-    for (const t of allTxs) if (effectiveDate(t)) s.add(cycleKey(effectiveDate(t), anchorDay));
+    for (const t of allTxs) if (effectiveDate(t)) s.add(resolveCycleKey(effectiveDate(t), anchorDay, cycleDatesMap));
     return Array.from(s).sort().reverse();
-  }, [allTxs, anchorDay]);
+  }, [allTxs, anchorDay, cycleDatesMap]);
 
   const filtered = useMemo(() => allTxs
     .filter(t => !filterLine   || t.line === filterLine)
-    .filter(t => !filterCycle  || cycleKey(effectiveDate(t), anchorDay) === filterCycle)
+    .filter(t => !filterCycle  || resolveCycleKey(effectiveDate(t), anchorDay, cycleDatesMap) === filterCycle)
     .filter(t => !filterStatus || (filterStatus === 'new' && !t.inHistory) || (filterStatus === 'history' && t.inHistory))
     .filter(t => !search       || (t.description || '').toLowerCase().includes(search.toLowerCase()) || (t.originalDesc || '').toLowerCase().includes(search.toLowerCase())),
-    [allTxs, filterLine, filterCycle, filterStatus, search, anchorDay]);
+    [allTxs, filterLine, filterCycle, filterStatus, search, anchorDay, cycleDatesMap]);
 
   // Bulk-select helpers — operate on the *visible* (after-filter, after-slice) set
   const visible = filtered.slice(0, 500);
@@ -2617,7 +2692,7 @@ function Transactions({ allTxs, lineNames, overrides, setOverride, clearOverride
           <div className="flex items-center gap-2 flex-wrap text-xs">
             <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search description…" className="px-2 py-1 border border-stone-300 text-sm w-44" />
             <select value={filterCycle} onChange={e => setFC(e.target.value)} className="px-2 py-1 border border-stone-300 text-sm">
-              <option value="">All cycles</option>{cycles.map(c => <option key={c} value={c}>{prettyCycle(c, anchorDay)}</option>)}
+              <option value="">All cycles</option>{cycles.map(c => <option key={c} value={c}>{prettyCycle(c, anchorDay, cycleDatesMap)}</option>)}
             </select>
             <select value={filterLine} onChange={e => setFL(e.target.value)} className="px-2 py-1 border border-stone-300 text-sm">
               <option value="">All lines</option>{lineNames.map(l => <option key={l}>{l}</option>)}
@@ -2698,8 +2773,8 @@ function Transactions({ allTxs, lineNames, overrides, setOverride, clearOverride
                     <td className="px-5 py-1.5 font-num text-xs">
                       <div className="text-stone-600">{t.date}</div>
                       {(() => {
-                        const naturalCycle = cycleKey(t.date, anchorDay);
-                        const effCycle = cycleKey(effectiveDate(t), anchorDay);
+                        const naturalCycle = resolveCycleKey(t.date, anchorDay, cycleDatesMap);
+                        const effCycle = resolveCycleKey(effectiveDate(t), anchorDay, cycleDatesMap);
                         const overrideActive = naturalCycle !== effCycle;
                         return (
                           <button onClick={() => setCycleEditorTx(t)}
@@ -2801,6 +2876,7 @@ function Transactions({ allTxs, lineNames, overrides, setOverride, clearOverride
         <CycleEditor
           tx={cycleEditorTx}
           anchorDay={anchorDay}
+          cycleDatesMap={cycleDatesMap}
           onClose={() => setCycleEditorTx(null)}
           onSave={(budgetDate) => { onUpdateBudgetDate(cycleEditorTx.hash, budgetDate); setCycleEditorTx(null); }}
         />
@@ -2896,9 +2972,9 @@ function MergeReviewModal({ proposals, approved, setApproved, onApply, onCancel 
    touching its actual Posting Date. Internally we store a Budget Date in
    the picked cycle so all the existing date-based math keeps working.
    ========================================================================== */
-function CycleEditor({ tx, anchorDay, onClose, onSave }) {
-  const naturalCycleStart = cycleKey(tx.date, anchorDay);
-  const currentCycleStart = cycleKey(effectiveDate(tx), anchorDay);
+function CycleEditor({ tx, anchorDay, cycleDatesMap, onClose, onSave }) {
+  const naturalCycleStart = resolveCycleKey(tx.date, anchorDay, cycleDatesMap);
+  const currentCycleStart = resolveCycleKey(effectiveDate(tx), anchorDay, cycleDatesMap);
   const prevCycleStart    = shiftCycle(naturalCycleStart, -1);
   const nextCycleStart    = shiftCycle(naturalCycleStart, 1);
   const hasOverride       = !!tx.budgetDate;
@@ -2919,7 +2995,7 @@ function CycleEditor({ tx, anchorDay, onClose, onSave }) {
           <div className="text-xs text-stone-500 mb-1">{tx.date}</div>
           <div className="text-sm text-stone-700 mb-3 truncate">{tx.description}</div>
           <div className="text-xs text-stone-500 mb-3">
-            Currently counts toward: <span className="font-medium text-stone-800">{prettyCycle(currentCycleStart, anchorDay)}</span>
+            Currently counts toward: <span className="font-medium text-stone-800">{prettyCycle(currentCycleStart, anchorDay, cycleDatesMap)}</span>
           </div>
 
           <div className="space-y-2">
@@ -2927,21 +3003,21 @@ function CycleEditor({ tx, anchorDay, onClose, onSave }) {
                     className={optionClass(currentCycleStart === prevCycleStart)}>
               <div className="flex items-center justify-between gap-3">
                 <span>← Previous cycle</span>
-                <span className="text-xs text-stone-500 font-num">{prettyCycle(prevCycleStart, anchorDay)}</span>
+                <span className="text-xs text-stone-500 font-num">{prettyCycle(prevCycleStart, anchorDay, cycleDatesMap)}</span>
               </div>
             </button>
             <button onClick={() => onSave(null)}
                     className={optionClass(!hasOverride)}>
               <div className="flex items-center justify-between gap-3">
                 <span>Default <span className="text-stone-500 text-xs">(by actual date)</span></span>
-                <span className="text-xs text-stone-500 font-num">{prettyCycle(naturalCycleStart, anchorDay)}</span>
+                <span className="text-xs text-stone-500 font-num">{prettyCycle(naturalCycleStart, anchorDay, cycleDatesMap)}</span>
               </div>
             </button>
             <button onClick={() => onSave(nextCycleStart)}
                     className={optionClass(currentCycleStart === nextCycleStart)}>
               <div className="flex items-center justify-between gap-3">
                 <span>Next cycle →</span>
-                <span className="text-xs text-stone-500 font-num">{prettyCycle(nextCycleStart, anchorDay)}</span>
+                <span className="text-xs text-stone-500 font-num">{prettyCycle(nextCycleStart, anchorDay, cycleDatesMap)}</span>
               </div>
             </button>
           </div>
@@ -3136,16 +3212,17 @@ function RulesEditor({ rules, lineNames, onSave, saving }) {
 /* ============================================================================
    Budget editor (also handles net income + anchor day)
    ========================================================================== */
-function BudgetEditor({ budget, budgetOverrides, onSaveOverrides, anchorDay, settings, onSave, saving }) {
+function BudgetEditor({ budget, budgetOverrides, onSaveOverrides, cycleDates, cycleDatesMap, onSaveCycleDates, anchorDay, settings, onSave, saving }) {
   const [draftBudget, setDraftBudget]     = useState(budget);
   const [draftSettings, setDraftSettings] = useState(settings);
   const [newLine, setNewLine]             = useState('');
 
   // Per-cycle overrides editor state
   const today = toISO(new Date());
-  const currentCycleKey = cycleKey(today, anchorDay || 25);
+  const currentCycleKey = resolveCycleKey(today, anchorDay || 25, cycleDatesMap);
   const [selectedOverrideCycle, setSelectedOverrideCycle] = useState(currentCycleKey);
   const [draftOverrides, setDraftOverrides] = useState(budgetOverrides || []);
+  const [draftCycleDates, setDraftCycleDates] = useState(cycleDates || []);
   const [newOverrideLine, setNewOverrideLine] = useState('');
   const [newOverrideLineCustom, setNewOverrideLineCustom] = useState('');
   const [newOverrideAmount, setNewOverrideAmount] = useState('');
@@ -3153,6 +3230,7 @@ function BudgetEditor({ budget, budgetOverrides, onSaveOverrides, anchorDay, set
   useEffect(() => setDraftBudget(budget),     [budget]);
   useEffect(() => setDraftSettings(settings), [settings]);
   useEffect(() => setDraftOverrides(budgetOverrides || []), [budgetOverrides]);
+  useEffect(() => setDraftCycleDates(cycleDates || []), [cycleDates]);
 
   const dirty =
     JSON.stringify(draftBudget) !== JSON.stringify(budget) ||
@@ -3169,6 +3247,11 @@ function BudgetEditor({ budget, budgetOverrides, onSaveOverrides, anchorDay, set
   const total = draftBudget.reduce((s, b) => s + b.amount, 0);
   const surplus = draftSettings.netIncome - total;
 
+  // Live map of the draft start-date overrides, so the picker labels and the
+  // "resulting window" preview update as you type before saving.
+  const draftCycleDatesMap = {};
+  for (const c of draftCycleDates) if (c.cycle && c.start) draftCycleDatesMap[c.cycle] = c.start;
+
   // Cycle options for the override picker: 2 past, current, 2 future
   const overrideCycleOptions = (() => {
     const cycles = [];
@@ -3176,7 +3259,7 @@ function BudgetEditor({ budget, budgetOverrides, onSaveOverrides, anchorDay, set
       const k = shiftCycle(currentCycleKey, i);
       if (k) cycles.push({
         key: k,
-        label: prettyCycle(k, anchorDay || 25) + (i === 0 ? ' · current' : i < 0 ? ' · past' : ' · future'),
+        label: prettyCycle(k, anchorDay || 25, draftCycleDatesMap) + (i === 0 ? ' · current' : i < 0 ? ' · past' : ' · future'),
       });
     }
     return cycles;
@@ -3184,6 +3267,23 @@ function BudgetEditor({ budget, budgetOverrides, onSaveOverrides, anchorDay, set
 
   const overridesForSelected = draftOverrides.filter(o => o.cycle === selectedOverrideCycle);
   const overridesDirty = JSON.stringify(draftOverrides) !== JSON.stringify(budgetOverrides || []);
+  const cycleDatesDirty = JSON.stringify(draftCycleDates) !== JSON.stringify(cycleDates || []);
+
+  // Start-date override for the selected cycle. Empty string = no override (the
+  // cycle starts on its natural anchor-derived date). Editing re-keys the row to
+  // the selected cycle; clearing it removes the row entirely.
+  const selectedCycleStartOverride = draftCycleDatesMap[selectedOverrideCycle] || '';
+  const naturalSelectedStart = selectedOverrideCycle;
+  const selectedWindow = cycleWindow(selectedOverrideCycle, anchorDay || 25, draftCycleDatesMap);
+  const setCycleStart = (startISO) => {
+    const others = draftCycleDates.filter(c => c.cycle !== selectedOverrideCycle);
+    if (startISO && startISO !== naturalSelectedStart) {
+      setDraftCycleDates([...others, { cycle: selectedOverrideCycle, start: startISO }]);
+    } else {
+      // Blank, or set back to the natural date → drop the override.
+      setDraftCycleDates(others);
+    }
+  };
 
   const updateOverride = (line, amount) =>
     setDraftOverrides(draftOverrides.map(o =>
@@ -3202,7 +3302,12 @@ function BudgetEditor({ budget, budgetOverrides, onSaveOverrides, anchorDay, set
     setNewOverrideLineCustom('');
     setNewOverrideAmount('');
   };
-  const saveOverrides = () => onSaveOverrides && onSaveOverrides(draftOverrides);
+  // One Save button covers both amount overrides and start-date overrides; it
+  // only calls each handler when that slice actually changed.
+  const saveOverrides = () => {
+    if (overridesDirty && onSaveOverrides) onSaveOverrides(draftOverrides);
+    if (cycleDatesDirty && onSaveCycleDates) onSaveCycleDates(draftCycleDates);
+  };
 
   return (
     <div className="space-y-4">
@@ -3325,7 +3430,7 @@ function BudgetEditor({ budget, budgetOverrides, onSaveOverrides, anchorDay, set
             <h2 className="font-display text-lg">Per-cycle overrides</h2>
             <div className="text-xs text-stone-500 mt-0.5">Tweak a budget line for one specific cycle without changing the default. Useful for one-offs like mission trips or holiday months.</div>
           </div>
-          {overridesDirty && (
+          {(overridesDirty || cycleDatesDirty) && (
             <button onClick={saveOverrides}
                     className="px-3 py-1.5 text-xs uppercase tracking-wider font-medium border border-slate-800 bg-slate-800 text-white hover:bg-slate-700">
               Save overrides
@@ -3343,6 +3448,34 @@ function BudgetEditor({ budget, budgetOverrides, onSaveOverrides, anchorDay, set
                   <option key={c.key} value={c.key}>{c.label}</option>
                 ))}
               </select>
+            </div>
+          </div>
+
+          {/* Cycle dates — override when this cycle starts (e.g. an early payday).
+              The end follows automatically: a cycle runs until the day before the
+              next cycle's start, so cycles always stay contiguous. */}
+          <div className="border border-stone-200 bg-stone-50 rounded-sm p-3">
+            <div className="flex items-end gap-4 flex-wrap">
+              <div>
+                <label className="text-[10px] uppercase tracking-wider text-stone-500 block mb-0.5">Default start</label>
+                <div className="text-sm font-num text-stone-500 py-1">{prettyDate(naturalSelectedStart)}</div>
+              </div>
+              <div>
+                <label className="text-[10px] uppercase tracking-wider text-stone-500 block mb-0.5">Override start date</label>
+                <input type="date" value={selectedCycleStartOverride}
+                       onChange={e => setCycleStart(e.target.value)}
+                       className="px-2 py-1 border border-stone-300 text-sm font-num" />
+              </div>
+              {selectedCycleStartOverride && (
+                <button onClick={() => setCycleStart('')}
+                        className="text-stone-400 hover:text-red-700 pb-1.5 flex items-center gap-1 text-xs"
+                        title="Clear start-date override">
+                  <IconTrash className="w-3.5 h-3.5" />reset
+                </button>
+              )}
+              <div className="text-xs text-stone-600 pb-1 ml-auto">
+                This cycle runs <span className="font-medium text-stone-800">{prettyDate(selectedWindow.from)} → {prettyDate(selectedWindow.to)}</span>
+              </div>
             </div>
           </div>
 

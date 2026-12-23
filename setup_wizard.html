@@ -63,6 +63,7 @@ const T_RAW       = 'Bank Statement';
 const T_HISTORY   = 'Transactions';
 const T_BUDGET    = 'Budget';
 const T_OVERRIDES = 'Budget Overrides';  // per-cycle adjustments to budget lines
+const T_CYCLEDATES= 'Cycle Dates';       // per-cycle start-date overrides (early paydays etc)
 const T_RULES     = 'Rules';
 const T_SETTINGS  = 'Settings';
 
@@ -71,6 +72,7 @@ const HEADERS = {
   [T_HISTORY]:   ['Account','Posting Date','Transaction Date','Description','Original Description','Parent Category','Category','Money In','Money Out','Fee','Line','Splits','Budget Date','Posted At'],
   [T_BUDGET]:    ['Line','Amount'],
   [T_OVERRIDES]: ['Cycle','Line','Amount'],
+  [T_CYCLEDATES]:['Cycle','Start'],
   [T_RULES]:     ['Line','Type','Value'],
   [T_SETTINGS]:  ['Key','Value'],
 };
@@ -115,7 +117,7 @@ function onOpen() {
 
 function ensureTabs_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  for (const tabName of [T_RAW, T_HISTORY, T_BUDGET, T_OVERRIDES, T_RULES, T_SETTINGS]) {
+  for (const tabName of [T_RAW, T_HISTORY, T_BUDGET, T_OVERRIDES, T_CYCLEDATES, T_RULES, T_SETTINGS]) {
     if (ss.getSheetByName(tabName)) continue;
     const sheet = ss.insertSheet(tabName);
     const h = HEADERS[tabName];
@@ -341,6 +343,7 @@ function handleAction_(action, body) {
     case 'remove-hidden-hash':   return removeHiddenHashServer_(body.hash);
     case 'save-budget':          return overwriteTab_(T_BUDGET, body.rows || []);
     case 'save-budget-overrides':return overwriteTab_(T_OVERRIDES, body.rows || []);
+    case 'save-cycle-dates':     return overwriteTab_(T_CYCLEDATES, body.rows || []);
     case 'save-rules':           return overwriteTab_(T_RULES, body.rows || []);
     case 'save-settings':        return overwriteSettings_(body.settings || {});
     case 'chat':                 return chatWithGemini_(body.messages || [], body.context || {});
@@ -388,6 +391,7 @@ function loadAll_() {
     transactions:     readTab_(T_HISTORY),
     budget:           readTab_(T_BUDGET),
     budgetOverrides:  readTab_(T_OVERRIDES),
+    cycleDates:       readTab_(T_CYCLEDATES),
     rules:            readTab_(T_RULES),
     settings:         readSettings_(),
   };
