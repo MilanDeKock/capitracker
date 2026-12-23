@@ -369,6 +369,16 @@ function BudgetTracker() {
   const [budgetOverrides, setBudgetOverrides] = useState(cached.budgetOverrides || []);
   const [cycleDates, setCycleDates]       = useState(cached.cycleDates     || []);
   const [rules, setRules]                 = useState(cached.rules          || []);
+  // Map of naturalCycleKeyISO → custom start ISO, consumed by the override-aware
+  // cycle helpers (resolveCycleKey / cycleWindow / prettyCycle). Declared up here
+  // so every consumer below — defaultRange, allCycles, cycleActuals — sees a
+  // populated map. (It referenced this before declaration previously, which under
+  // Babel's const→var hoisting silently read `undefined` and ignored overrides.)
+  const cycleDatesMap = useMemo(() => {
+    const m = {};
+    for (const c of cycleDates) if (c.cycle && c.start) m[c.cycle] = c.start;
+    return m;
+  }, [cycleDates]);
   const [settings, setSettings]           = useState(cached.settings       || { netIncome: 0, anchorDay: 25, fuelGrade: 'p95Coastal' });
   const [rawStatements, setRawStatements] = useState(cached.rawStatements  || []);
   const [history, setHistory]             = useState(cached.history        || []);
@@ -1128,14 +1138,6 @@ function BudgetTracker() {
       setSyncStatus({ kind: 'err', message: 'Cycle dates save failed: ' + (e.message || String(e)), when: new Date() });
     }
   }
-
-  // Map of naturalCycleKeyISO → custom start ISO, for the override-aware cycle
-  // helpers (resolveCycleKey / cycleWindow / prettyCycle).
-  const cycleDatesMap = useMemo(() => {
-    const m = {};
-    for (const c of cycleDates) if (c.cycle && c.start) m[c.cycle] = c.start;
-    return m;
-  }, [cycleDates]);
 
   // Merge default budget with per-cycle overrides for a given cycle key.
   // Lines that exist only as overrides (e.g. one-off "Mission Trip") are
